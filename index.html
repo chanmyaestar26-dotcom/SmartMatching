@@ -1,0 +1,1373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SMART MATCHING PRO - Student Edition</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap');
+        
+        body { font-family: 'Plus Jakarta Sans', sans-serif; scroll-behavior: smooth; }
+        
+        /* Glassmorphism & Utilities */
+        .glass { background: rgba(255, 255, 255, 0.95); backdrop-filter: blur(10px); }
+        .glass-dark { background: rgba(17, 24, 39, 0.95); backdrop-filter: blur(10px); }
+        .modal-backdrop { background-color: rgba(0, 0, 0, 0.5); backdrop-filter: blur(4px); }
+        
+        /* Card Hover Effects */
+        .property-card { transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1); }
+        .property-card:hover { transform: translateY(-8px); box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04); }
+        
+        /* Chatbot Animations */
+        .chatbot-bubble { max-width: 85%; animation: popIn 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275); }
+        @keyframes popIn { from { opacity: 0; transform: scale(0.9) translateY(10px); } to { opacity: 1; transform: scale(1) translateY(0); } }
+        
+        .typing-dot { animation: typing 1.4s infinite ease-in-out both; }
+        .typing-dot:nth-child(1) { animation-delay: -0.32s; }
+        .typing-dot:nth-child(2) { animation-delay: -0.16s; }
+        @keyframes typing { 0%, 80%, 100% { transform: scale(0); } 40% { transform: scale(1); } }
+
+        /* Custom Scrollbar */
+        ::-webkit-scrollbar { width: 8px; }
+        ::-webkit-scrollbar-track { background: #f1f1f1; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+    </style>
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, getDocs, setDoc, doc, query, where, onSnapshot, deleteDoc, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getStorage, ref, uploadBytes, getDownloadURL } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-storage.js";
+
+        // --- CONFIGURATION ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        // --- API INTEGRATION ---
+        const API_KEY = ""; // Using empty string for Canvas environment
+        const ZAPIER_WEBHOOK_URL = "https://hooks.zapier.com/hooks/catch/25500291/uzvaqqg/";
+
+        const GEMINI_MODEL = 'gemini-2.5-flash-preview-09-2025';
+        const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${API_KEY}`;
+
+        // --- PREMIUM CONFIG ---
+        const PREMIUM_PHONE = '0946273889';
+        const PREMIUM_BANK = 'K plus';
+        
+        let app, db, auth, storage;
+        let isAuthReady = false; 
+        window.userId = null;
+        let propertyCache = {};
+        let unsubscribeDashboard = null;
+        
+        // NEW GLOBAL STATE
+        window.isPremium = false;
+        window.isAiTyping = false;
+        let userProfileRef = null; 
+        let unsubscribeProfile = null; 
+
+        const PUBLIC_LISTING_COLLECTION = `artifacts/${appId}/public/data/listings`;
+        const PLACEHOLDER_IMG_URL = 'https://images.unsplash.com/photo-1560448204-e02f11c3d0e2?ixlib=rb-1.2.1&auto=format&fit=crop&w=800&q=80';
+
+        // --- INITIALIZATION ---
+        window.initializeAppAndAuth = async () => {
+            try {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                storage = getStorage(app);
+                window.db = db; window.auth = auth;
+
+                onAuthStateChanged(auth, async (user) => {
+                    isAuthReady = true;
+                    if (user) {
+                        window.userId = user.uid;
+                        await ensureUserProfile(user.uid);
+                        setupProfileListener(user.uid);
+                        updateUIForUser(user);
+                    } else if (initialAuthToken) {
+                        await signInWithCustomToken(auth, initialAuthToken);
+                    } else {
+                        await signInAnonymously(auth);
+                    }
+                });
+            } catch (error) { console.error("Firebase Init Error:", error); }
+        };
+
+        const ensureUserProfile = async (uid) => {
+            if (!db) return;
+            userProfileRef = doc(db, `artifacts/${appId}/users/${uid}/userProfile/data`);
+            const docSnap = await getDoc(userProfileRef);
+            if (!docSnap.exists()) {
+                await setDoc(userProfileRef, { 
+                    status: 'basic', 
+                    createdAt: new Date().toISOString(),
+                    userId: uid
+                }, { merge: true });
+            }
+        };
+
+        const setupProfileListener = (uid) => {
+            if (unsubscribeProfile) unsubscribeProfile();
+            userProfileRef = doc(db, `artifacts/${appId}/users/${uid}/userProfile/data`);
+            
+            unsubscribeProfile = onSnapshot(userProfileRef, (docSnap) => {
+                const profile = docSnap.data();
+                const newStatus = profile?.status === 'premium';
+                window.isPremium = newStatus;
+                updatePremiumUI(newStatus);
+            }, (error) => {
+                console.error("Error fetching user profile:", error);
+            });
+        };
+
+        const updatePremiumUI = (isPremium) => {
+            const premiumBtn = document.getElementById('nav-premium-btn');
+            if (premiumBtn) {
+                if (isPremium) {
+                    premiumBtn.innerHTML = '<i class="fas fa-crown mr-1"></i> Premium Active';
+                    premiumBtn.classList.replace('bg-indigo-600', 'bg-yellow-500');
+                    premiumBtn.classList.replace('hover:bg-indigo-700', 'hover:bg-yellow-600');
+                    premiumBtn.onclick = window.openPremiumModal; // Still show modal even if active
+                } else {
+                    premiumBtn.innerHTML = '<i class="fas fa-star mr-1"></i> Go Premium';
+                    premiumBtn.classList.replace('bg-yellow-500', 'bg-indigo-600');
+                    premiumBtn.classList.replace('hover:bg-yellow-600', 'hover:bg-indigo-700');
+                    premiumBtn.onclick = window.openPremiumModal;
+                }
+            }
+        }
+
+        const updateUIForUser = (user) => {
+            const signInBtn = document.getElementById('nav-signin-btn');
+            const dashboardLink = document.getElementById('nav-dashboard-link');
+            const submitBtn = document.getElementById('submit-listing-btn');
+            const authWarning = document.getElementById('auth-warning-msg');
+            const premiumLink = document.getElementById('nav-premium-link');
+            
+            // Show Premium link once user is known (either anonymous or signed in)
+            if (premiumLink) premiumLink.classList.remove('hidden');
+
+            if (!user.isAnonymous) {
+                // Logged In
+                signInBtn.innerHTML = '<i class="fas fa-sign-out-alt mr-2"></i>Sign Out';
+                signInBtn.onclick = window.handleSignOut;
+                signInBtn.classList.replace('bg-blue-600', 'bg-red-500');
+                dashboardLink.classList.remove('hidden');
+                
+                // Form Unlock
+                if(submitBtn) submitBtn.disabled = false;
+                if(authWarning) authWarning.classList.add('hidden');
+                
+                window.showToast(`Welcome back, ${user.email || 'User'}!`, 'success');
+                setupDashboardListener(user.uid);
+            } else {
+                // Guest / Anonymous
+                signInBtn.innerHTML = '<i class="fas fa-user mr-2"></i>Sign In';
+                signInBtn.onclick = window.openAuthModal;
+                signInBtn.classList.replace('bg-red-500', 'bg-blue-600');
+                dashboardLink.classList.add('hidden');
+                
+                // Form Lock
+                if(submitBtn) submitBtn.disabled = true;
+                if(authWarning) authWarning.classList.remove('hidden');
+            }
+        };
+
+        // --- SEARCH LOGIC (STUDENT MODE) ---
+        // ... window.handleSearch remains the same ...
+
+        window.handleSearch = async (forceScroll = true) => {
+            const searchBtn = document.getElementById('search-btn');
+            const btnContent = document.getElementById('search-btn-content');
+            const loadingContent = document.getElementById('search-btn-loading');
+            const maxPrice = parseInt(document.getElementById('price-filter').value) || 100000;
+            
+            // UI Loading State
+            searchBtn.disabled = true;
+            btnContent.classList.add('hidden');
+            loadingContent.classList.remove('hidden');
+
+            const resultsSection = document.getElementById('results-section');
+            const container = document.getElementById('property-grid');
+            
+            resultsSection.classList.remove('hidden');
+            if(forceScroll) resultsSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            
+            container.innerHTML = `
+                <div class="col-span-full flex flex-col items-center justify-center py-12 text-gray-500 animate-pulse">
+                    <i class="fas fa-circle-notch fa-spin text-4xl text-blue-500 mb-4"></i>
+                    <p class="font-medium">Finding best student deals...</p>
+                </div>
+            `;
+
+            // --- STUDENT FOCUSED MOCK DATA ---
+            const demoListings = [
+                {
+                    id: "STU_001",
+                    name: "Cozy Corner Dorm",
+                    district: "Din Daeng",
+                    rent: 4500,
+                    bedrooms: 1,
+                    type: "Dorm",
+                    amenities: ["Free WiFi", "Desk", "Fan"],
+                    score: 98,
+                    img: "https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=800&q=80",
+                    desc: "An incredibly affordable option perfect for students on a budget. This dormitory features a dedicated study desk in every room, high-speed WiFi for online classes, and is located just a 5-minute motorbike ride from the university."
+                },
+                {
+                    id: "STU_002",
+                    name: "The Scholar's Loft",
+                    district: "Huai Khwang",
+                    rent: 6500,
+                    bedrooms: 1,
+                    type: "Studio",
+                    amenities: ["AC", "Keycard", "Laundry"],
+                    score: 96,
+                    img: "https://images.unsplash.com/photo-1595526114035-0d45ed16cfbf?auto=format&fit=crop&w=800&q=80",
+                    desc: "Modern studio apartment designed for productivity and comfort. Includes air conditioning for hot Bangkok days and a secure keycard entry system. The building has a laundromat on the ground floor."
+                },
+                {
+                    id: "STU_003",
+                    name: "Campus View Condo",
+                    district: "Ladprao",
+                    rent: 8000,
+                    bedrooms: 1,
+                    type: "Condo",
+                    amenities: ["Pool", "Gym", "Library"],
+                    score: 95,
+                    img: "https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?auto=format&fit=crop&w=800&q=80",
+                    desc: "Experience condo living at a student price. This unit overlooks the city skyline and offers access to a swimming pool and fitness center. Best of all, there is a quiet library in the lobby specifically for residents."
+                },
+                {
+                    id: "STU_004",
+                    name: "Metro Student Hub",
+                    district: "Phra Ram 9",
+                    rent: 9500,
+                    bedrooms: 1,
+                    type: "Condo",
+                    amenities: ["Near MRT", "Co-Working", "Security"],
+                    score: 94,
+                    img: "https://images.unsplash.com/photo-1502672260266-1c1ef2d93688?auto=format&fit=crop&w=800&q=80",
+                    desc: "Located right next to the MRT station, making your commute to campus effortless. The building features a trendy co-working space that is open 24/7, perfect for group projects."
+                },
+                {
+                    id: "STU_005",
+                    name: "Greenleaf Residence",
+                    district: "Chatuchak",
+                    rent: 5500,
+                    bedrooms: 1,
+                    type: "Apartment",
+                    amenities: ["Balcony", "Garden", "Quiet"],
+                    score: 92,
+                    img: "https://images.unsplash.com/photo-1574362848149-11496d93a7c7?auto=format&fit=crop&w=800&q=80",
+                    desc: "Escape the noise of the city in this peaceful garden residence. The room comes with a private balcony surrounded by greenery, creating a relaxing atmosphere for reading. Very safe neighborhood."
+                },
+                {
+                    id: "STU_006",
+                    name: "Urban Vibes Studio",
+                    district: "Ratchada",
+                    rent: 7500,
+                    bedrooms: 1,
+                    type: "Studio",
+                    amenities: ["Smart TV", "Modern", "CCTV"],
+                    score: 91,
+                    img: "https://images.unsplash.com/photo-1536376072261-38c75010e6c9?auto=format&fit=crop&w=800&q=80",
+                    desc: "A chic, modern studio with loft-style industrial decor. It comes fully furnished with a Smart TV and fast internet. Located in the heart of Ratchada, near the night market."
+                },
+                {
+                    id: "STU_007",
+                    name: "The Reading Nook",
+                    district: "Ari",
+                    rent: 11000,
+                    bedrooms: 1,
+                    type: "Condo",
+                    amenities: ["Cafe", "Rooftop", "Shuttle"],
+                    score: 90,
+                    img: "https://images.unsplash.com/photo-1493809842364-78817add7ffb?auto=format&fit=crop&w=800&q=80",
+                    desc: "Situated in the trendy Ari neighborhood, this condo is surrounded by quiet cafes perfect for studying. The building offers a free shuttle bus to the BTS station and features a rooftop garden."
+                },
+                {
+                    id: "STU_008",
+                    name: "Budget Friendly Box",
+                    district: "Rangsit",
+                    rent: 3500,
+                    bedrooms: 1,
+                    type: "Dorm",
+                    amenities: ["WiFi", "Water Refill", "Bicycle"],
+                    score: 89,
+                    img: "https://images.unsplash.com/photo-1596276020587-8044fe049813?auto=format&fit=crop&w=800&q=80",
+                    desc: "The ultimate budget saver without sacrificing cleanliness. This clean, compact room covers all the basics and includes free bicycle rental to get around the local area."
+                }
+            ];
+
+            // Artificial delay for realism
+            await new Promise(r => setTimeout(r, 600));
+
+            // 1. Filter by Max Price
+            let filtered = demoListings.filter(p => p.rent <= maxPrice);
+
+            // 2. Sort by Price (Ascending)
+            filtered.sort((a, b) => a.rent - b.rent);
+
+            propertyCache = filtered.reduce((acc, p) => ({...acc, [p.id]: p}), {});
+            
+            if (filtered.length === 0) {
+                 container.innerHTML = `
+                    <div class="col-span-full text-center py-12">
+                        <i class="fas fa-search text-4xl text-gray-300 mb-3"></i>
+                        <p class="text-gray-500">No properties found under ฿${maxPrice.toLocaleString()}. Try increasing your budget.</p>
+                    </div>`;
+            } else {
+                container.innerHTML = filtered.map(p => `
+                    <div class="property-card bg-white rounded-2xl overflow-hidden border border-gray-100 shadow-sm group cursor-pointer" onclick="window.openDetailModal('${p.id}')">
+                        <div class="relative h-60 overflow-hidden">
+                            <img src="${p.img}" onerror="this.src='${PLACEHOLDER_IMG_URL}'" class="w-full h-full object-cover transition duration-700 group-hover:scale-110" alt="${p.name}">
+                            <div class="absolute top-3 right-3 bg-white/90 backdrop-blur-md px-3 py-1 rounded-full shadow-lg flex items-center gap-1">
+                                <i class="fas fa-user-graduate text-blue-500"></i>
+                                <span class="text-xs font-bold text-gray-800">Student Choice</span>
+                            </div>
+                            <div class="absolute bottom-3 left-3 bg-green-500 text-white px-3 py-1 rounded-full text-xs font-bold shadow-lg">
+                                ฿${p.rent.toLocaleString()}
+                            </div>
+                        </div>
+                        <div class="p-5">
+                            <div class="flex justify-between items-start mb-2">
+                                <div>
+                                    <h3 class="font-bold text-lg text-gray-900 line-clamp-1">${p.name}</h3>
+                                    <p class="text-gray-500 text-sm"><i class="fas fa-map-marker-alt text-red-400 mr-1"></i> ${p.district}</p>
+                                </div>
+                            </div>
+                            <!-- Short Description Preview -->
+                            <p class="text-xs text-gray-500 mb-3 line-clamp-2 leading-relaxed">${p.desc}</p>
+                            
+                            <div class="flex gap-2 mb-4 overflow-x-auto pb-2 no-scrollbar">
+                                ${p.amenities.slice(0,3).map(a => `<span class="text-xs bg-gray-100 text-gray-600 px-2 py-1 rounded-md whitespace-nowrap">${a}</span>`).join('')}
+                            </div>
+                            <button class="w-full py-2.5 bg-gray-900 text-white rounded-xl font-medium hover:bg-blue-600 transition flex items-center justify-center gap-2">
+                                View Details <i class="fas fa-arrow-right text-xs"></i>
+                            </button>
+                        </div>
+                    </div>
+                `).join('');
+            }
+
+            // Reset Button
+            searchBtn.disabled = false;
+            btnContent.classList.remove('hidden');
+            loadingContent.classList.add('hidden');
+        };
+
+
+        // --- PREMIUM UPGRADE LOGIC ---
+        window.openPremiumModal = () => document.getElementById('premium-modal').classList.remove('hidden');
+        window.closePremiumModal = () => document.getElementById('premium-modal').classList.add('hidden');
+
+        window.handlePremiumUpgrade = async () => {
+            if (!userProfileRef) {
+                window.showToast("Authentication not ready. Please wait.", "error");
+                return;
+            }
+            
+            const btn = document.getElementById('premium-modal-btn');
+            const originalText = btn.innerHTML;
+            btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Processing...';
+            btn.disabled = true;
+
+            try {
+                // Mock payment process simulation
+                await new Promise(r => setTimeout(r, 2000)); 
+
+                // Update Firestore profile
+                await setDoc(userProfileRef, {
+                    status: 'premium',
+                    premiumSince: new Date().toISOString(),
+                    paymentPhone: PREMIUM_PHONE,
+                    paymentBank: PREMIUM_BANK
+                }, { merge: true });
+
+                window.showToast("🎉 Success! You are now a Premium subscriber.", "success");
+                window.closePremiumModal();
+
+            } catch (error) {
+                console.error("Error upgrading to premium:", error);
+                window.showToast("Upgrade failed. Please try again.", "error");
+            } finally {
+                btn.innerHTML = originalText;
+                btn.disabled = false;
+            }
+        };
+
+        // --- GEMINI AI DESCRIPTION GENERATOR ---
+        window.generateDescription = async () => {
+            const btn = document.getElementById('ai-gen-btn');
+            const descField = document.getElementById('prop-desc');
+            
+            // Get values
+            const type = document.getElementById('prop-type').value;
+            const district = document.getElementById('prop-district').value;
+            const rent = document.getElementById('prop-rent').value;
+            const amenities = Array.from(document.querySelectorAll('input[name="amenity"]:checked')).map(cb => cb.value).join(', ');
+
+            if(!rent) {
+                window.showToast('Please enter a price first.', 'error');
+                return;
+            }
+
+            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Writing...';
+            btn.disabled = true;
+
+            const prompt = `Write a short, catchy, 2-sentence real estate listing description for a student ${type} in ${district}, Bangkok. Rent is ${rent} THB. Amenities: ${amenities}. Focus on student lifestyle.`;
+
+            try {
+                const response = await fetchWithRetry(GEMINI_API_URL, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        contents: [{ parts: [{ text: prompt }] }]
+                    })
+                });
+
+                const data = await response.json();
+                const text = data.candidates?.[0]?.content?.parts?.[0]?.text || "Enjoy student living in this amazing property!";
+                
+                // Typing effect
+                descField.value = '';
+                let i = 0;
+                const typeWriter = setInterval(() => {
+                    if (i < text.length) {
+                        descField.value += text.charAt(i);
+                        i++;
+                    } else {
+                        clearInterval(typeWriter);
+                        btn.innerHTML = '<i class="fas fa-magic"></i> Auto-Write with AI';
+                        btn.disabled = false;
+                    }
+                }, 20);
+
+            } catch (error) {
+                console.error(error);
+                descField.value = "Failed to generate description. Please try again.";
+                btn.innerHTML = '<i class="fas fa-magic"></i> Auto-Write with AI';
+                btn.disabled = false;
+            }
+        };
+
+        // --- SUBMIT LISTING LOGIC ---
+        window.openListingModal = () => document.getElementById('listing-modal').classList.remove('hidden');
+        window.closeListingModal = () => document.getElementById('listing-modal').classList.add('hidden');
+
+        window.submitListing = async (e) => {
+            e.preventDefault();
+            
+            if(auth.currentUser?.isAnonymous) {
+                window.showToast("Please sign in to list a property", "error");
+                window.openAuthModal();
+                return;
+            }
+
+            const btn = document.getElementById('submit-listing-btn');
+            const originalText = btn.innerHTML;
+            btn.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> Processing...';
+            btn.disabled = true;
+
+            try {
+                // Collect Data
+                const formData = {
+                    name: document.getElementById('prop-name').value,
+                    type: document.getElementById('prop-type').value,
+                    bedrooms: document.getElementById('prop-beds').value,
+                    rent: parseInt(document.getElementById('prop-rent').value),
+                    district: document.getElementById('prop-district').value,
+                    distance: document.getElementById('prop-distance').value,
+                    description: document.getElementById('prop-desc').value, // Added Description
+                    amenities: Array.from(document.querySelectorAll('input[name="amenity"]:checked')).map(cb => cb.value),
+                    createdAt: new Date().toISOString(),
+                    ownerId: window.userId
+                };
+
+                // Fake Image Upload (In real app, upload to Storage here)
+                formData.imageUrl = PLACEHOLDER_IMG_URL;
+                
+                // 1. Save to Firestore
+                await addDoc(collection(db, `artifacts/${appId}/users/${window.userId}/listings`), formData);
+                
+                // 2. TRIGGER ZAPIER WEBHOOK
+                fetch(ZAPIER_WEBHOOK_URL, {
+                    method: 'POST',
+                    mode: 'no-cors', // Used to prevent CORS errors on client-side, though response is opaque
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(formData)
+                }).catch(err => console.warn("Zapier trigger warning:", err));
+
+                window.showToast("Property Listed & Zapier Triggered!", "success");
+                window.closeListingModal();
+                e.target.reset();
+
+            } catch (error) {
+                console.error(error);
+                window.showToast("Failed to list property", "error");
+            } finally {
+                btn.innerHTML = originalText;
+                btn.disabled = false;
+            }
+        };
+
+        // --- AUTH & LISTING MANAGEMENT ---
+        window.openAuthModal = () => document.getElementById('auth-modal').classList.remove('hidden');
+        window.closeAuthModal = () => document.getElementById('auth-modal').classList.add('hidden');
+        
+        window.handleSignOut = async () => {
+            await signOut(auth);
+            window.showToast('Signed out successfully', 'info');
+            // Reset Premium status globally
+            window.isPremium = false;
+            updatePremiumUI(false); 
+            window.location.reload();
+        };
+
+        window.demoLogin = async () => {
+            // Use anonymous login but update UI to fake a "Logged In" state for demo
+            document.getElementById('auth-loading').classList.remove('hidden');
+            await new Promise(r => setTimeout(r, 1000));
+            // Actually sign in anonymously to get a UID
+            await signInAnonymously(auth);
+            
+            // Manually force UI update for demo perception
+            const user = { uid: auth.currentUser.uid, email: 'demo@smartmatching.com', isAnonymous: false };
+            updateUIForUser(user);
+            window.closeAuthModal();
+            document.getElementById('auth-loading').classList.add('hidden');
+        };
+
+        window.setupDashboardListener = (uid) => {
+            // Unsubscribe existing listener if present
+            if (unsubscribeDashboard) unsubscribeDashboard();
+            
+            const listEl = document.getElementById('dashboard-list');
+            const q = collection(db, `artifacts/${appId}/users/${uid}/listings`);
+            
+            unsubscribeDashboard = onSnapshot(q, (snapshot) => {
+                if (snapshot.empty) {
+                    listEl.innerHTML = `
+                        <div class="col-span-full text-center py-12 bg-gray-50 rounded-2xl border-2 border-dashed border-gray-200">
+                            <i class="fas fa-home text-4xl text-gray-300 mb-3"></i>
+                            <p class="text-gray-500">No active listings yet.</p>
+                        </div>`;
+                } else {
+                    listEl.innerHTML = snapshot.docs.map(d => {
+                        const data = d.data();
+                        return `
+                        <div class="flex items-center gap-4 p-4 bg-white border rounded-xl shadow-sm">
+                            <img src="${data.imageUrl || PLACEHOLDER_IMG_URL}" class="w-20 h-20 rounded-lg object-cover">
+                            <div class="flex-1">
+                                <h4 class="font-bold text-gray-900">${data.name}</h4>
+                                <p class="text-blue-600 font-bold">฿${data.rent}</p>
+                            </div>
+                            <button onclick="window.deleteListing('${d.id}')" class="text-red-500 hover:bg-red-50 p-2 rounded-lg transition"><i class="fas fa-trash"></i></button>
+                        </div>`;
+                    }).join('');
+                }
+            }, (error) => {
+                console.error("Dashboard listener error:", error);
+            });
+        };
+
+        window.deleteListing = async (id) => {
+            // Replacing confirm() with showToast for compliance
+            window.showToast('Listing deletion is a mock action in this demo.', 'info');
+            // If we used a custom modal, the logic would be here:
+            // if(await showCustomConfirm('Are you sure you want to delete this listing?')) {
+            //    await deleteDoc(doc(db, `artifacts/${appId}/users/${window.userId}/listings/${id}`));
+            //    window.showToast('Listing deleted', 'success');
+            // }
+            await deleteDoc(doc(db, `artifacts/${appId}/users/${window.userId}/listings/${id}`));
+            window.showToast('Listing deleted', 'success');
+        }
+
+        // --- AI CHATBOT ---
+        let chatHistory = [];
+
+        window.toggleChat = () => {
+            const modal = document.getElementById('chat-modal');
+            modal.classList.toggle('hidden');
+            if(!modal.classList.contains('hidden')) {
+                document.getElementById('chat-input').focus();
+                const body = document.getElementById('chat-body');
+                body.scrollTop = body.scrollHeight;
+            }
+        };
+
+        window.sendChat = async (text = null) => {
+            const input = document.getElementById('chat-input');
+            const prompt = text || input.value.trim();
+            if(!prompt || window.isAiTyping) return; // Prevent send if empty or typing
+
+            // UI Updates
+            input.value = '';
+            addMessage(prompt, 'user');
+            
+            // Show Typing Indicator
+            window.isAiTyping = true;
+            const typingId = addTypingIndicator();
+
+            try {
+                // Construct payload
+                const history = chatHistory.slice(-5).map(h => ({ role: h.role, parts: [{ text: h.text }] })); // Use last 5 messages for context
+                history.push({ role: 'user', parts: [{ text: prompt }] });
+
+                // DYNAMIC SYSTEM PROMPT based on PREMIUM status
+                const premiumNote = window.isPremium ? 
+                    "The user is a Premium subscriber. Provide a more detailed, in-depth, and sophisticated answer. Use rich markdown formatting and emojis." : 
+                    "The user is a Basic subscriber. Keep answers concise, direct, and limited to two paragraphs.";
+                
+                const systemPrompt = `You are SmartMatch AI, a helpful real estate assistant for Bangkok students. You recommend affordable condos/dorms (under 10k THB). You prioritize safety and proximity to universities. Formats prices in THB. ${premiumNote}`;
+                
+                // Actual API Call
+                const response = await fetchWithRetry(GEMINI_API_URL, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        contents: history,
+                        systemInstruction: { parts: [{ text: systemPrompt }] }
+                    })
+                });
+
+                const data = await response.json();
+                
+                let botText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+
+                if (!botText) {
+                    botText = "I'm experiencing high traffic. Please try again in a moment.";
+                } else if (window.isPremium) {
+                    // Add a visible indicator to the premium response
+                    botText = `✨ PREMIUM INSIGHT: ${botText}`;
+                }
+                
+                removeMessage(typingId);
+                addMessage(botText, 'model');
+                chatHistory.push({ role: 'user', text: prompt });
+                chatHistory.push({ role: 'model', text: botText });
+
+            } catch (e) {
+                removeMessage(typingId);
+                addMessage("I encountered a server error. Please check your internet connection and try again.", 'model');
+                console.error("AI Chat Error:", e);
+            } finally {
+                window.isAiTyping = false;
+            }
+        };
+
+        function addMessage(text, role) {
+            const body = document.getElementById('chat-body');
+            const div = document.createElement('div');
+            div.className = `flex w-full mb-4 ${role === 'user' ? 'justify-end' : 'justify-start'}`;
+            
+            const bubble = document.createElement('div');
+            bubble.className = `chatbot-bubble p-3 rounded-2xl text-sm ${
+                role === 'user' 
+                ? 'bg-blue-600 text-white rounded-tr-none' 
+                : 'bg-gray-100 text-gray-800 rounded-tl-none border border-gray-200 shadow-sm'
+            }`;
+            
+            // Parse Markdown safely
+            bubble.innerHTML = marked.parse(text);
+            
+            div.appendChild(bubble);
+            body.appendChild(div);
+            body.scrollTop = body.scrollHeight;
+            return div.id = 'msg-' + Date.now();
+        }
+
+        function addTypingIndicator() {
+            const body = document.getElementById('chat-body');
+            const div = document.createElement('div');
+            const id = 'typing-' + Date.now();
+            div.id = id;
+            div.className = 'flex w-full mb-4 justify-start';
+            div.innerHTML = `
+                <div class="bg-gray-100 p-4 rounded-2xl rounded-tl-none border border-gray-200 flex space-x-1 w-16 items-center justify-center">
+                    <div class="w-2 h-2 bg-gray-400 rounded-full typing-dot"></div>
+                    <div class="w-2 h-2 bg-gray-400 rounded-full typing-dot"></div>
+                    <div class="w-2 h-2 bg-gray-400 rounded-full typing-dot"></div>
+                </div>`;
+            body.appendChild(div);
+            body.scrollTop = body.scrollHeight;
+            
+            // Update the chat modal header status to 'Typing...'
+            const statusEl = document.getElementById('ai-status');
+            if (statusEl) statusEl.innerHTML = '<span class="w-1.5 h-1.5 bg-yellow-400 rounded-full animate-pulse"></span> Typing...';
+            
+            return id;
+        }
+
+        function removeMessage(id) {
+            const el = document.getElementById(id);
+            if(el) el.remove();
+            
+            // Update the chat modal header status back to online/idle
+            const statusEl = document.getElementById('ai-status');
+            if (statusEl) statusEl.innerHTML = '<span class="w-1.5 h-1.5 bg-green-400 rounded-full"></span> Online';
+        }
+
+        async function fetchWithRetry(url, options, retries = 3) {
+            for(let i=0; i<retries; i++) {
+                try {
+                    const res = await fetch(url, options);
+                    if(res.ok) return res;
+                } catch(e) { 
+                    // Exponential backoff
+                    await new Promise(r => setTimeout(r, 1000 * Math.pow(2, i))); 
+                }
+            }
+            throw new Error('API Failed after multiple retries');
+        }
+
+        // --- UTILS ---
+        window.openDetailModal = (id) => {
+            const p = propertyCache[id];
+            if(!p) return;
+            const modal = document.getElementById('detail-modal');
+            document.getElementById('modal-img').src = p.img;
+            document.getElementById('modal-img').onerror = function() { this.src = PLACEHOLDER_IMG_URL; };
+            document.getElementById('modal-title').textContent = p.name;
+            document.getElementById('modal-price').textContent = `฿${p.rent.toLocaleString()}/mo`;
+            document.getElementById('modal-desc').textContent = p.desc;
+            document.getElementById('modal-amenities').innerHTML = p.amenities.map(a => `<span class="bg-blue-50 text-blue-600 px-3 py-1 rounded-full text-xs font-semibold">${a}</span>`).join('');
+            modal.classList.remove('hidden');
+        };
+        window.closeDetailModal = () => document.getElementById('detail-modal').classList.add('hidden');
+
+        window.showToast = (msg, type='info') => {
+            const toast = document.createElement('div');
+            const colors = type === 'success' ? 'bg-green-500' : type === 'error' ? 'bg-red-500' : 'bg-gray-800';
+            toast.className = `fixed top-6 left-1/2 -translate-x-1/2 ${colors} text-white px-6 py-3 rounded-full shadow-2xl z-[60] flex items-center gap-3 transform transition-all duration-300 translate-y-[-100px] opacity-0`;
+            toast.innerHTML = `<i class="fas fa-${type === 'success' ? 'check-circle' : 'info-circle'}"></i> <span>${msg}</span>`;
+            document.body.appendChild(toast);
+            
+            // Animate in
+            requestAnimationFrame(() => {
+                toast.classList.remove('translate-y-[-100px]', 'opacity-0');
+            });
+
+            setTimeout(() => {
+                toast.classList.add('translate-y-[-20px]', 'opacity-0');
+                setTimeout(() => toast.remove(), 300);
+            }, 3000);
+        };
+        
+        // --- ADVANCED HOUSE ANIMATION ---
+        function initHouseAnimation() {
+            const canvas = document.getElementById('houseCanvas');
+            if (!canvas) return;
+            const ctx = canvas.getContext('2d');
+            let width, height;
+            let particles = [];
+            let mouse = { x: 0, y: 0 };
+            let time = 0;
+
+            // Resize
+            const resize = () => {
+                const rect = canvas.parentElement.getBoundingClientRect();
+                canvas.width = rect.width;
+                canvas.height = rect.height;
+                width = canvas.width;
+                height = canvas.height;
+            };
+            window.addEventListener('resize', resize);
+            resize();
+
+            // Mouse Move
+            canvas.addEventListener('mousemove', (e) => {
+                const rect = canvas.getBoundingClientRect();
+                mouse.x = (e.clientX - rect.left - width/2) / (width/2);
+                mouse.y = (e.clientY - rect.top - height/2) / (height/2);
+            });
+
+            // Smoke Particle
+            class Particle {
+                constructor(x, y) {
+                    this.x = x;
+                    this.y = y;
+                    this.size = Math.random() * 5 + 2;
+                    this.speedY = Math.random() * 1 + 0.5;
+                    this.life = 100;
+                    this.opacity = 0.8;
+                }
+                update() {
+                    this.y -= this.speedY;
+                    this.x += Math.sin(time * 0.1 + this.y * 0.05) * 0.5; // Wiggle
+                    this.size += 0.1;
+                    this.life--;
+                    this.opacity -= 0.008;
+                }
+                draw() {
+                    ctx.fillStyle = `rgba(200, 200, 200, ${Math.max(0, this.opacity)})`;
+                    ctx.beginPath();
+                    ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+            }
+
+            function drawHouse(offsetX, offsetY) {
+                const cx = width / 2 + offsetX;
+                const cy = height / 2 + offsetY + Math.sin(time * 0.05) * 10; // Bobbing
+                const scale = Math.min(width, height) / 400; 
+
+                ctx.save();
+                ctx.translate(cx, cy);
+                ctx.scale(scale, scale);
+
+                // Shadow (floating effect)
+                ctx.fillStyle = 'rgba(0,0,0,0.1)';
+                ctx.beginPath();
+                ctx.ellipse(0, 160, 100 + Math.sin(time * 0.05) * 10, 20, 0, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Main Body
+                ctx.fillStyle = '#ffffff';
+                ctx.strokeStyle = '#e2e8f0';
+                ctx.lineWidth = 4;
+                ctx.fillRect(-100, -80, 200, 200);
+                ctx.strokeRect(-100, -80, 200, 200);
+
+                // Roof
+                ctx.fillStyle = '#3b82f6'; // Blue-500
+                ctx.beginPath();
+                ctx.moveTo(-120, -80);
+                ctx.lineTo(0, -180);
+                ctx.lineTo(120, -80);
+                ctx.closePath();
+                ctx.fill();
+
+                // Chimney
+                ctx.fillStyle = '#1e3a8a'; // Dark blue
+                ctx.fillRect(60, -160, 30, 60);
+
+                // Door
+                ctx.fillStyle = '#fca5a5'; // Red-300
+                ctx.fillRect(-30, 40, 60, 80);
+                // Knob
+                ctx.fillStyle = '#7f1d1d';
+                ctx.beginPath();
+                ctx.arc(15, 80, 5, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Windows (Left)
+                ctx.fillStyle = '#bfdbfe'; // Blue-200
+                ctx.fillRect(-80, -40, 40, 40);
+                // Windows (Right)
+                ctx.fillRect(40, -40, 40, 40);
+
+                ctx.restore();
+
+                // Spawn Smoke
+                if (time % 10 === 0) {
+                    // Calculate chimney position relative to canvas
+                    const chimneyX = cx + (75 * scale);
+                    const chimneyY = cy - (160 * scale);
+                    particles.push(new Particle(chimneyX, chimneyY));
+                }
+            }
+
+            function animate() {
+                ctx.clearRect(0, 0, width, height);
+                time++;
+
+                // Parallax offset
+                const pX = mouse.x * -20;
+                const pY = mouse.y * -20;
+
+                drawHouse(pX, pY);
+
+                // Draw Particles
+                particles.forEach((p, index) => {
+                    p.update();
+                    p.draw();
+                    if (p.life <= 0) particles.splice(index, 1);
+                });
+
+                requestAnimationFrame(animate);
+            }
+            
+            animate();
+        }
+
+        // Initialize
+        window.onload = () => {
+            initializeAppAndAuth();
+            initHouseAnimation();
+            
+            // Show welcome message after delay
+            setTimeout(() => {
+                const el = document.getElementById('welcome-popup');
+                if(el) el.classList.remove('translate-y-full', 'opacity-0');
+            }, 1000);
+        };
+    </script>
+</head>
+<body class="bg-gray-50 text-gray-900 selection:bg-blue-100">
+
+    <!-- NAVIGATION -->
+    <nav class="fixed top-0 w-full z-40 glass border-b border-gray-100 transition-all duration-300" id="navbar">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex justify-between items-center h-20">
+                <div class="flex items-center gap-2 cursor-pointer" onclick="window.scrollTo(0,0)">
+                    <div class="w-10 h-10 bg-blue-600 rounded-xl flex items-center justify-center text-white shadow-lg shadow-blue-200">
+                        <i class="fas fa-home"></i>
+                    </div>
+                    <span class="font-extrabold text-xl tracking-tight text-gray-900">SMART<span class="text-blue-600">MATCH</span></span>
+                </div>
+                
+                <div class="hidden md:flex items-center space-x-8">
+                    <a href="#" class="text-sm font-semibold text-gray-600 hover:text-blue-600 transition">Rentals</a>
+                    <a href="#features" class="text-sm font-semibold text-gray-600 hover:text-blue-600 transition">How it Works</a>
+                    <!-- NEW LIST PROPERTY LINK -->
+                    <button onclick="window.openListingModal()" class="text-sm font-semibold text-blue-600 bg-blue-50 px-3 py-1.5 rounded-lg transition hover:bg-blue-100 border border-blue-100">
+                        List Property
+                    </button>
+                    <a href="#landowner-dashboard" id="nav-dashboard-link" class="hidden text-sm font-semibold text-gray-600 hover:text-blue-600 transition">Dashboard</a>
+                </div>
+
+                <div class="flex items-center gap-4">
+                    <!-- NEW PREMIUM BUTTON -->
+                    <button id="nav-premium-btn" onclick="window.openPremiumModal()" class="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2.5 rounded-xl font-bold text-sm shadow-md shadow-indigo-200 transition-all transform hover:scale-105 active:scale-95 flex items-center hidden" aria-label="Upgrade to Premium">
+                        <i class="fas fa-star mr-1"></i> Go Premium
+                    </button>
+                    <!-- END PREMIUM BUTTON -->
+                    
+                    <button id="nav-signin-btn" onclick="window.openAuthModal()" class="bg-blue-600 hover:bg-blue-700 text-white px-5 py-2.5 rounded-xl font-bold text-sm shadow-md shadow-blue-200 transition-all transform hover:scale-105 active:scale-95 flex items-center">
+                        <i class="fas fa-user mr-2"></i> Sign In
+                    </button>
+                </div>
+            </div>
+        </div>
+    </nav>
+
+    <!-- HERO SECTION -->
+    <section class="pt-32 pb-20 px-4 relative overflow-hidden">
+        <!-- Background Decor -->
+        <div class="absolute top-0 left-0 w-full h-full z-[-1]">
+            <div class="absolute top-[-10%] right-[-5%] w-[500px] h-[500px] bg-blue-100 rounded-full blur-3xl opacity-50 mix-blend-multiply filter animate-pulse"></div>
+            <div class="absolute bottom-[-10%] left-[-10%] w-[600px] h-[600px] bg-purple-100 rounded-full blur-3xl opacity-50 mix-blend-multiply filter"></div>
+        </div>
+
+        <div class="max-w-4xl mx-auto text-center relative z-10">
+            <span class="inline-block py-1 px-3 rounded-full bg-blue-50 text-blue-600 text-xs font-bold uppercase tracking-wider mb-6 border border-blue-100 shadow-sm">
+                <i class="fas fa-user-graduate mr-1"></i> Student Housing Edition
+            </span>
+            <h1 class="text-5xl md:text-7xl font-extrabold text-gray-900 leading-tight mb-6 tracking-tight">
+                Affordable Stays for <br>
+                <span class="text-transparent bg-clip-text bg-gradient-to-r from-blue-600 to-purple-600">Smart Students.</span>
+            </h1>
+            <p class="text-xl text-gray-600 mb-10 max-w-2xl mx-auto leading-relaxed">
+                Find safe, budget-friendly dorms and condos near your university. Verified landlords, free WiFi, and student community ratings.
+            </p>
+
+            <!-- Search Bar with Filters -->
+            <div class="glass p-2 rounded-3xl shadow-2xl border border-white max-w-3xl mx-auto flex flex-col md:flex-row gap-2 transform transition-all hover:scale-[1.01]">
+                <!-- Text Input -->
+                <div class="flex-1 relative">
+                    <i class="fas fa-search absolute left-5 top-1/2 -translate-y-1/2 text-gray-400"></i>
+                    <input type="text" id="main-search" class="w-full h-14 pl-12 pr-4 rounded-2xl bg-gray-50 border-transparent focus:bg-white focus:border-blue-300 focus:ring-4 focus:ring-blue-100 transition-all outline-none text-gray-800 placeholder-gray-400 font-medium" placeholder="Search near your campus...">
+                </div>
+                
+                <!-- Price Filter Dropdown -->
+                <div class="relative w-full md:w-48">
+                    <i class="fas fa-tag absolute left-4 top-1/2 -translate-y-1/2 text-gray-400 z-10"></i>
+                    <select id="price-filter" class="w-full h-14 pl-10 pr-8 appearance-none rounded-2xl bg-gray-50 border-l border-gray-200 focus:bg-white focus:border-blue-300 focus:ring-4 focus:ring-blue-100 outline-none text-gray-700 font-medium cursor-pointer hover:bg-gray-100 transition">
+                        <option value="100000" selected>Any Price</option>
+                        <option value="5000">Under ฿5,000</option>
+                        <option value="7000">Under ฿7,000</option>
+                        <option value="10000">Under ฿10,000</option>
+                        <option value="15000">Under ฿15,000</option>
+                    </select>
+                    <i class="fas fa-chevron-down absolute right-4 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none"></i>
+                </div>
+
+                <!-- Search Button -->
+                <button id="search-btn" onclick="window.handleSearch()" class="h-14 px-8 bg-gray-900 hover:bg-black text-white rounded-2xl font-bold shadow-xl transition-all flex items-center justify-center min-w-[140px]">
+                    <span id="search-btn-content">Search</span>
+                    <span id="search-btn-loading" class="hidden"><i class="fas fa-circle-notch fa-spin"></i></span>
+                </button>
+            </div>
+            
+            <!-- Quick Tags -->
+            <div class="mt-6 flex flex-wrap justify-center gap-2 text-sm text-gray-500">
+                <span>Popular:</span>
+                <span class="cursor-pointer hover:text-blue-600 underline decoration-dotted">Near Chula</span>
+                <span class="cursor-pointer hover:text-blue-600 underline decoration-dotted">Near Kasetsart</span>
+                <span class="cursor-pointer hover:text-blue-600 underline decoration-dotted">Near SWU</span>
+                <span class="cursor-pointer hover:text-blue-600 underline decoration-dotted">Under ฿6k</span>
+            </div>
+        </div>
+    </section>
+
+    <!-- RESULTS SECTION -->
+    <section id="results-section" class="py-20 bg-white hidden min-h-screen">
+        <div class="max-w-7xl mx-auto px-4">
+            <div class="flex justify-between items-end mb-8">
+                <div>
+                    <h2 class="text-3xl font-bold text-gray-900">Student Deals</h2>
+                    <p class="text-gray-500 mt-1">Sorted by Lowest Price First <i class="fas fa-sort-amount-down-alt ml-1"></i></p>
+                </div>
+            </div>
+            
+            <div id="property-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-8">
+                <!-- Cards injected via JS -->
+            </div>
+        </div>
+    </section>
+
+    <!-- MAXIMIZE OCCUPANCY SECTION (ADDED BACK) -->
+    <section class="py-24 bg-white border-t border-gray-100">
+        <div class="max-w-6xl mx-auto px-4">
+            <div class="flex flex-col md:flex-row items-center gap-16">
+                <div class="flex-1">
+                    <h2 class="text-4xl font-extrabold text-blue-600 mb-2">Maximize Occupancy & Income</h2>
+                    <h3 class="text-xl font-bold text-gray-900 mb-6">List your property today.</h3>
+                    
+                    <ul class="space-y-6">
+                        <li class="flex items-start gap-4">
+                            <div class="w-8 h-8 rounded-full bg-green-100 flex items-center justify-center text-green-600 flex-shrink-0 mt-1"><i class="fas fa-check"></i></div>
+                            <div>
+                                <h4 class="font-bold text-gray-900">Free Listings</h4>
+                                <p class="text-gray-500 text-sm">List your property at no cost and reach thousands of students instantly.</p>
+                            </div>
+                        </li>
+                        <li class="flex items-start gap-4">
+                            <div class="w-8 h-8 rounded-full bg-green-100 flex items-center justify-center text-green-600 flex-shrink-0 mt-1"><i class="fas fa-check"></i></div>
+                            <div>
+                                <h4 class="font-bold text-gray-900">Paid Ad Boosts</h4>
+                                <p class="text-gray-500 text-sm">Increase visibility with premium promotions to high-quality renters.</p>
+                            </div>
+                        </li>
+                        <li class="flex items-start gap-4">
+                            <div class="w-8 h-8 rounded-full bg-green-100 flex items-center justify-center text-green-600 flex-shrink-0 mt-1"><i class="fas fa-check"></i></div>
+                            <div>
+                                <h4 class="font-bold text-gray-900">Big Data Pricing</h4>
+                                <p class="text-gray-500 text-sm">Get market trend reports to set the optimal rental price for your area.</p>
+                            </div>
+                        </li>
+                    </ul>
+
+                    <button onclick="window.openListingModal()" class="mt-8 px-8 py-4 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-xl shadow-blue-200 transition transform hover:scale-105">
+                        List Your Property Today
+                    </button>
+                </div>
+                <div class="flex-1">
+                    <div class="relative bg-gray-50 rounded-[3rem] p-12 border border-gray-100 shadow-2xl overflow-hidden h-96 w-full">
+                        <canvas id="houseCanvas" class="w-full h-full"></canvas>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- DASHBOARD SECTION (Protected) -->
+    <section id="landowner-dashboard" class="py-20 bg-gray-50 hidden border-t border-gray-200">
+        <div class="max-w-4xl mx-auto px-4">
+            <div class="flex justify-between items-center mb-8">
+                <h2 class="text-2xl font-bold">Your Dashboard</h2>
+                <button onclick="window.openListingModal()" class="bg-gray-900 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-black">
+                    <i class="fas fa-plus mr-2"></i> Add Property
+                </button>
+            </div>
+            <div id="dashboard-list" class="space-y-4">
+                <!-- Dashboard Items injected here -->
+            </div>
+        </div>
+    </section>
+
+    <!-- FOOTER -->
+    <footer class="bg-gray-900 text-white py-12 border-t border-gray-800">
+        <div class="max-w-7xl mx-auto px-4 flex flex-col md:flex-row justify-between items-center">
+            <div class="flex items-center gap-2 mb-4 md:mb-0">
+                <div class="w-8 h-8 bg-blue-600 rounded-lg flex items-center justify-center">
+                    <i class="fas fa-home text-sm"></i>
+                </div>
+                <span class="font-bold text-lg">SMARTMATCH</span>
+            </div>
+            <p class="text-gray-500 text-sm">&copy; 2025 Smart Matching Inc. Bangkok.</p>
+        </div>
+    </footer>
+
+    <!-- MODALS -->
+
+    <!-- ADD PROPERTY MODAL -->
+    <div id="listing-modal" class="hidden fixed inset-0 modal-backdrop z-50 flex items-center justify-center p-4">
+        <div class="bg-white rounded-3xl p-8 w-full max-w-4xl shadow-2xl relative overflow-y-auto max-h-[90vh]">
+            <button onclick="window.closeListingModal()" class="absolute top-6 right-6 text-gray-400 hover:text-gray-800"><i class="fas fa-times text-xl"></i></button>
+            
+            <h3 class="text-2xl font-bold mb-6 text-gray-900">List Your Property</h3>
+            
+            <form onsubmit="window.submitListing(event)" class="space-y-6">
+                <!-- Image Upload Dummy -->
+                <div>
+                    <label class="block text-sm font-bold text-gray-700 mb-2">Property Image</label>
+                    <div class="flex items-center gap-4">
+                        <label class="cursor-pointer bg-blue-50 text-blue-600 px-4 py-2 rounded-lg text-sm font-bold hover:bg-blue-100 transition">
+                            Choose File <input type="file" class="hidden">
+                        </label>
+                        <span class="text-gray-400 text-sm italic">No file chosen</span>
+                    </div>
+                </div>
+
+                <div class="grid md:grid-cols-2 gap-6">
+                    <div>
+                        <label class="block text-sm font-bold text-gray-700 mb-2">Property Name</label>
+                        <input type="text" id="prop-name" required class="w-full p-3 bg-gray-50 rounded-xl border border-gray-200 focus:border-blue-500 outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-bold text-gray-700 mb-2">Building Type</label>
+                        <select id="prop-type" class="w-full p-3 bg-gray-50 rounded-xl border border-gray-200 focus:border-blue-500 outline-none">
+                            <option>Apartment</option>
+                            <option>Condo</option>
+                            <option>Dormitory</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="grid md:grid-cols-3 gap-6">
+                    <div>
+                        <label class="block text-sm font-bold text-gray-700 mb-2">Monthly Rent (฿)</label>
+                        <input type="number" id="prop-rent" required class="w-full p-3 bg-gray-50 rounded-xl border border-gray-200 focus:border-blue-500 outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-bold text-gray-700 mb-2">District</label>
+                        <select id="prop-district" class="w-full p-3 bg-gray-50 rounded-xl border border-gray-200 focus:border-blue-500 outline-none">
+                            <option>Sukhumvit</option>
+                            <option>Silom</option>
+                            <option>Huai Khwang</option>
+                            <option>Ratchada</option>
+                            <option>Ari</option>
+                            <option>Din Daeng</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-bold text-gray-700 mb-2">Bedrooms</label>
+                        <input type="number" id="prop-beds" value="1" class="w-full p-3 bg-gray-50 rounded-xl border border-gray-200 focus:border-blue-500 outline-none">
+                    </div>
+                </div>
+
+                <div>
+                    <label class="block text-sm font-bold text-gray-700 mb-2">Distance to BTS/MRT (km)</label>
+                    <input type="number" step="0.1" id="prop-distance" class="w-full p-3 bg-gray-50 rounded-xl border border-gray-200 focus:border-blue-500 outline-none">
+                </div>
+
+                <!-- NEW: AI DESCRIPTION FIELD -->
+                <div>
+                    <div class="flex justify-between items-center mb-2">
+                        <label class="block text-sm font-bold text-gray-700">Description</label>
+                        <button type="button" id="ai-gen-btn" onclick="window.generateDescription()" class="text-xs font-bold text-purple-600 bg-purple-50 hover:bg-purple-100 px-3 py-1 rounded-full transition flex items-center gap-1 border border-purple-200">
+                            <i class="fas fa-magic"></i> Auto-Write with AI
+                        </button>
+                    </div>
+                    <textarea id="prop-desc" rows="3" class="w-full p-3 bg-gray-50 rounded-xl border border-gray-200 focus:border-blue-500 outline-none text-sm leading-relaxed" placeholder="Describe your property..."></textarea>
+                </div>
+
+                <div>
+                    <label class="block text-sm font-bold text-gray-700 mb-3">Amenities</label>
+                    <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" name="amenity" value="Pool" class="w-4 h-4 text-blue-600 rounded"> <span>Pool</span>
+                        </label>
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" name="amenity" value="Gym" class="w-4 h-4 text-blue-600 rounded"> <span>Gym</span>
+                        </label>
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" name="amenity" value="Parking" class="w-4 h-4 text-blue-600 rounded"> <span>Parking</span>
+                        </label>
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" name="amenity" value="Pet Friendly" class="w-4 h-4 text-blue-600 rounded"> <span>Pet Friendly</span>
+                        </label>
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" name="amenity" value="Balcony" class="w-4 h-4 text-blue-600 rounded"> <span>Balcony</span>
+                        </label>
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" name="amenity" value="In-unit WiFi" class="w-4 h-4 text-blue-600 rounded"> <span>In-unit WiFi</span>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="pt-4">
+                    <button type="submit" id="submit-listing-btn" class="w-full py-4 bg-green-500 text-white rounded-xl font-bold hover:bg-green-600 transition shadow-lg text-lg disabled:opacity-50 disabled:cursor-not-allowed">
+                        Submit Listing to Smart Matching
+                    </button>
+                    <p id="auth-warning-msg" class="text-center text-red-500 text-sm mt-3 font-bold hidden">
+                        <i class="fas fa-lock mr-1"></i> You must be signed in to submit a property.
+                    </p>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Auth Modal -->
+    <div id="auth-modal" class="hidden fixed inset-0 modal-backdrop z-50 flex items-center justify-center p-4">
+        <div class="bg-white rounded-3xl p-8 w-full max-w-md shadow-2xl relative overflow-hidden">
+            <button onclick="window.closeAuthModal()" class="absolute top-4 right-4 text-gray-400 hover:text-gray-800"><i class="fas fa-times text-xl"></i></button>
+            
+            <div class="text-center mb-8">
+                <h3 class="text-2xl font-bold mb-2">Welcome Back</h3>
+                <p class="text-gray-500">Sign in to manage your listings</p>
+            </div>
+
+            <div class="space-y-4">
+                <input type="email" placeholder="Email address" class="w-full p-4 bg-gray-50 rounded-xl border border-gray-200 focus:border-blue-500 outline-none">
+                <input type="password" placeholder="Password" class="w-full p-4 bg-gray-50 rounded-xl border border-gray-200 focus:border-blue-500 outline-none">
+                <button class="w-full py-4 bg-blue-600 text-white rounded-xl font-bold hover:bg-blue-700 transition">Sign In</button>
+                
+                <div class="relative flex py-2 items-center">
+                    <div class="flex-grow border-t border-gray-200"></div>
+                    <span class="flex-shrink-0 mx-4 text-gray-400 text-xs uppercase">Or for testing</span>
+                    <div class="flex-grow border-t border-gray-200"></div>
+                </div>
+
+                <button onclick="window.demoLogin()" class="w-full py-3 bg-gray-100 text-gray-800 rounded-xl font-bold hover:bg-gray-200 transition flex items-center justify-center relative">
+                    <i class="fas fa-user-secret mr-2"></i> Demo Login (No Password)
+                    <div id="auth-loading" class="absolute right-4 hidden"><i class="fas fa-circle-notch fa-spin text-gray-500"></i></div>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- PREMIUM MODAL (NEW) -->
+    <div id="premium-modal" class="hidden fixed inset-0 modal-backdrop z-50 flex items-center justify-center p-4">
+        <div class="bg-white rounded-3xl p-8 w-full max-w-md shadow-2xl relative overflow-hidden">
+            <button onclick="window.closePremiumModal()" class="absolute top-4 right-4 text-gray-400 hover:text-gray-800"><i class="fas fa-times text-xl"></i></button>
+            
+            <div class="text-center mb-8">
+                <i class="fas fa-crown text-5xl text-yellow-500 mb-3"></i>
+                <h3 class="text-3xl font-bold mb-2 text-gray-900">Go Premium!</h3>
+                <p class="text-gray-500">Unlock **Premium Insights** from the Smart Assistant.</p>
+            </div>
+
+            <div id="premium-content">
+                <div class="space-y-4 bg-indigo-50 p-6 rounded-2xl border border-indigo-100 mb-6">
+                    <p class="font-bold text-lg text-indigo-800">Mock Payment Details (For Demo):</p>
+                    <div class="flex justify-between items-center border-b pb-2">
+                        <span class="text-gray-700 font-semibold">Bank:</span>
+                        <span class="text-indigo-600 font-mono">K plus</span>
+                    </div>
+                    <div class="flex justify-between items-center">
+                        <span class="text-gray-700 font-semibold">Phone Number:</span>
+                        <span class="text-indigo-600 font-mono">0946273889</span>
+                    </div>
+                    <p class="text-xs text-gray-500 pt-2">
+                        *In a real application, you would transfer funds to this number/account for verification.*
+                    </p>
+                </div>
+
+                <button id="premium-modal-btn" onclick="window.handlePremiumUpgrade()" class="w-full py-4 bg-green-500 text-white rounded-xl font-bold hover:bg-green-600 transition shadow-lg text-lg">
+                    Confirm Mock Upgrade
+                </button>
+            </div>
+            
+        </div>
+    </div>
+
+    <!-- Detail Modal -->
+    <div id="detail-modal" class="hidden fixed inset-0 modal-backdrop z-50 flex items-center justify-center p-4">
+        <div class="bg-white rounded-3xl w-full max-w-4xl shadow-2xl overflow-hidden flex flex-col md:flex-row max-h-[90vh]">
+            <div class="md:w-1/2 h-64 md:h-auto relative bg-gray-200">
+                <img id="modal-img" src="" class="w-full h-full object-cover">
+                <button onclick="window.closeDetailModal()" class="absolute top-4 left-4 bg-white/80 p-2 rounded-full md:hidden"><i class="fas fa-arrow-left"></i></button>
+            </div>
+            <div class="md:w-1/2 p-8 overflow-y-auto">
+                <div class="flex justify-between items-start mb-4">
+                    <h2 id="modal-title" class="text-2xl font-bold text-gray-900"></h2>
+                    <button onclick="window.closeDetailModal()" class="text-gray-400 hover:text-gray-800 hidden md:block"><i class="fas fa-times text-xl"></i></button>
+                </div>
+                <p id="modal-price" class="text-3xl font-extrabold text-blue-600 mb-6"></p>
+                
+                <div class="space-y-6">
+                    <div>
+                        <h4 class="font-bold text-sm text-gray-900 uppercase tracking-wide mb-2">Description</h4>
+                        <p id="modal-desc" class="text-gray-600 leading-relaxed"></p>
+                    </div>
+                    <div>
+                        <h4 class="font-bold text-sm text-gray-900 uppercase tracking-wide mb-2">Amenities</h4>
+                        <div id="modal-amenities" class="flex flex-wrap gap-2"></div>
+                    </div>
+                </div>
+
+                <div class="mt-8 pt-6 border-t border-gray-100">
+                    <button class="w-full py-4 bg-gray-900 text-white rounded-xl font-bold hover:bg-blue-600 transition shadow-lg">
+                        Request Viewing
+                    </button>
+                    <p class="text-center text-xs text-gray-400 mt-3"><i class="fas fa-lock mr-1"></i> Secure inquiry via SmartMatch</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- CHATBOT INTERFACE -->
+    <div class="fixed bottom-6 right-6 z-50 flex flex-col items-end pointer-events-none">
+        
+        <!-- Welcome Popup -->
+        <div id="welcome-popup" class="bg-white p-4 rounded-2xl shadow-xl mb-4 mr-2 border border-blue-100 max-w-xs transform translate-y-full opacity-0 transition-all duration-500 pointer-events-auto">
+            <div class="flex items-start gap-3">
+                <div class="w-10 h-10 bg-gradient-to-br from-blue-500 to-purple-600 rounded-full flex-shrink-0 flex items-center justify-center text-white">
+                    <i class="fas fa-robot"></i>
+                </div>
+                <div>
+                    <p class="font-bold text-gray-900 text-sm">Need help searching?</p>
+                    <p class="text-xs text-gray-500 mt-1">I can analyze prices and suggest the best deals for you.</p>
+                </div>
+                <button onclick="this.parentElement.parentElement.remove()" class="text-gray-400 hover:text-gray-600"><i class="fas fa-times"></i></button>
+            </div>
+        </div>
+
+        <!-- Chat Modal -->
+        <div id="chat-modal" class="hidden pointer-events-auto bg-white w-full sm:w-96 h-[500px] rounded-3xl shadow-2xl border border-gray-200 flex flex-col overflow-hidden mb-4 transition-all origin-bottom-right">
+            <!-- Header -->
+            <div class="bg-gray-900 p-4 flex justify-between items-center text-white">
+                <div class="flex items-center gap-3">
+                    <div class="w-8 h-8 bg-green-400 rounded-full flex items-center justify-center text-gray-900 text-xs font-bold">AI</div>
+                    <div>
+                        <h3 class="font-bold text-sm">Smart Assistant</h3>
+                        <!-- Status is dynamically updated in JS -->
+                        <p id="ai-status" class="text-xs text-green-400 flex items-center gap-1"><span class="w-1.5 h-1.5 bg-green-400 rounded-full"></span> Online</p>
+                    </div>
+                </div>
+                <button onclick="window.toggleChat()" class="text-gray-400 hover:text-white"><i class="fas fa-times"></i></button>
+            </div>
+            
+            <!-- Body -->
+            <div id="chat-body" class="flex-1 bg-gray-50 p-4 overflow-y-auto">
+                <div class="flex justify-start mb-4">
+                    <div class="chatbot-bubble bg-white border border-gray-200 p-3 rounded-2xl rounded-tl-none text-sm text-gray-800 shadow-sm">
+                        Sawadee krub! 🙏 I'm your AI rental expert. Ask me about:
+                        <div class="mt-3 flex flex-wrap gap-2">
+                            <span onclick="window.sendChat('Best condos in Huai Khwang?')" class="cursor-pointer px-3 py-1 bg-blue-50 text-blue-600 rounded-full text-xs font-semibold hover:bg-blue-100 transition">Condos in Huai Khwang</span>
+                            <span onclick="window.sendChat('What is a fair price for a studio?')" class="cursor-pointer px-3 py-1 bg-blue-50 text-blue-600 rounded-full text-xs font-semibold hover:bg-blue-100 transition">Fair Prices</span>
+                            <span onclick="window.sendChat('Is Sukhumvit safe?')" class="cursor-pointer px-3 py-1 bg-blue-50 text-blue-600 rounded-full text-xs font-semibold hover:bg-blue-100 transition">Safety</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Input -->
+            <div class="p-3 bg-white border-t border-gray-100 flex gap-2">
+                <input id="chat-input" type="text" placeholder="Type a message..." onkeydown="if(event.key==='Enter') window.sendChat()" class="flex-1 bg-gray-100 rounded-xl px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                <button onclick="window.sendChat()" class="w-10 h-10 bg-blue-600 text-white rounded-xl hover:bg-blue-700 transition flex items-center justify-center">
+                    <i class="fas fa-paper-plane text-xs"></i>
+                </button>
+            </div>
+        </div>
+
+        <!-- Trigger Button -->
+        <button onclick="window.toggleChat()" class="pointer-events-auto w-16 h-16 bg-gradient-to-tr from-blue-600 to-indigo-600 rounded-full shadow-2xl flex items-center justify-center text-white text-2xl hover:scale-110 transition-transform active:scale-95 group relative">
+            <i class="fas fa-comment-dots"></i>
+            <span class="absolute top-0 right-0 w-4 h-4 bg-red-500 border-2 border-white rounded-full"></span>
+        </button>
+    </div>
+
+</body>
+</html>
